@@ -1521,6 +1521,31 @@ static void reims_vgpu_pci_reset(DeviceState *dev)
     }
 }
 
+static bool reims_vgpu_pci_get_draw_log(Object *obj, Error **errp)
+{
+    uint32_t enabled = 0;
+    int rc;
+
+    (void)obj;
+    rc = reims_vgpu_qemu_draw_log_get(&enabled);
+    if (rc != REIMS_VGPU_QEMU_OK) {
+        error_setg(errp, "reims-vgpu draw-log get failed: %d", rc);
+        return false;
+    }
+    return enabled != 0;
+}
+
+static void reims_vgpu_pci_set_draw_log(Object *obj, bool value, Error **errp)
+{
+    int rc;
+
+    (void)obj;
+    rc = reims_vgpu_qemu_draw_log_set(value ? 1u : 0u);
+    if (rc != REIMS_VGPU_QEMU_OK) {
+        error_setg(errp, "reims-vgpu draw-log set failed: %d", rc);
+    }
+}
+
 static void reims_vgpu_pci_instance_init(Object *obj)
 {
     PCIDevice *pdev = PCI_DEVICE(obj);
@@ -1549,6 +1574,12 @@ static void reims_vgpu_pci_class_init(ObjectClass *klass, const void *data)
     dc->hotpluggable = false;
     dc->user_creatable = true;
     device_class_set_legacy_reset(dc, reims_vgpu_pci_reset);
+    object_class_property_add_bool(klass, "draw-log",
+                                   reims_vgpu_pci_get_draw_log,
+                                   reims_vgpu_pci_set_draw_log);
+    object_class_property_set_description(
+        klass, "draw-log",
+        "Enable verbose reims-vgpu draw logging at runtime");
 }
 
 static const TypeInfo reims_vgpu_pci_info = {
