@@ -1371,6 +1371,126 @@ static void reims_vgpu_pci_reset(DeviceState *dev)
     }
 }
 
+static bool reims_vgpu_pci_get_draw_log(Object *obj, Error **errp)
+{
+    uint32_t enabled = 0;
+    int rc;
+
+    (void)obj;
+    rc = reims_vgpu_qemu_draw_log_get(&enabled);
+    if (rc != REIMS_VGPU_QEMU_OK) {
+        error_setg(errp, "reims-vgpu draw-log get failed: %d", rc);
+        return false;
+    }
+    return enabled != 0;
+}
+
+static void reims_vgpu_pci_set_draw_log(Object *obj, bool value, Error **errp)
+{
+    int rc;
+
+    (void)obj;
+    rc = reims_vgpu_qemu_draw_log_set(value ? 1u : 0u);
+    if (rc != REIMS_VGPU_QEMU_OK) {
+        error_setg(errp, "reims-vgpu draw-log set failed: %d", rc);
+    }
+}
+
+static char *reims_vgpu_pci_get_pipeline_dump_filter(Object *obj, Error **errp)
+{
+    char value[REIMS_VGPU_QEMU_PIPELINE_FILTER_MAX + 1] = { 0 };
+    int rc;
+
+    (void)obj;
+    rc = reims_vgpu_qemu_pipeline_dump_filter_get(value, sizeof(value));
+    if (rc != REIMS_VGPU_QEMU_OK) {
+        error_setg(errp, "reims-vgpu pipeline-dump-filter get failed: %d", rc);
+        return g_strdup("");
+    }
+    return g_strdup(value);
+}
+
+static void reims_vgpu_pci_set_pipeline_dump_filter(Object *obj,
+                                                     const char *value,
+                                                     Error **errp)
+{
+    size_t len = value ? strlen(value) : 0;
+    int rc;
+
+    (void)obj;
+    rc = reims_vgpu_qemu_pipeline_dump_filter_set(value, len);
+    if (rc != REIMS_VGPU_QEMU_OK) {
+        error_setg(errp, "reims-vgpu pipeline-dump-filter set failed: %d", rc);
+    }
+}
+
+static bool reims_vgpu_pci_get_pipeline_dump_next(Object *obj, Error **errp)
+{
+    uint32_t enabled = 0;
+    int rc;
+
+    (void)obj;
+    rc = reims_vgpu_qemu_pipeline_dump_next_get(&enabled);
+    if (rc != REIMS_VGPU_QEMU_OK) {
+        error_setg(errp, "reims-vgpu pipeline-dump-next get failed: %d", rc);
+        return false;
+    }
+    return enabled != 0;
+}
+
+static void reims_vgpu_pci_set_pipeline_dump_next(Object *obj, bool value,
+                                                   Error **errp)
+{
+    int rc;
+
+    (void)obj;
+    rc = reims_vgpu_qemu_pipeline_dump_next_set(value ? 1u : 0u);
+    if (rc != REIMS_VGPU_QEMU_OK) {
+        error_setg(errp, "reims-vgpu pipeline-dump-next set failed: %d", rc);
+    }
+}
+
+static bool reims_vgpu_pci_get_shader_override_reload(Object *obj,
+                                                       Error **errp)
+{
+    uint32_t running = 0;
+    int rc;
+
+    (void)obj;
+    rc = reims_vgpu_qemu_shader_override_reload_get(&running);
+    if (rc != REIMS_VGPU_QEMU_OK) {
+        error_setg(errp, "reims-vgpu shader-override-reload get failed: %d", rc);
+        return false;
+    }
+    return running != 0;
+}
+
+static void reims_vgpu_pci_set_shader_override_reload(Object *obj, bool value,
+                                                       Error **errp)
+{
+    int rc;
+
+    (void)obj;
+    rc = reims_vgpu_qemu_shader_override_reload_set(value ? 1u : 0u);
+    if (rc != REIMS_VGPU_QEMU_OK) {
+        error_setg(errp, "reims-vgpu shader-override-reload set failed: %d", rc);
+    }
+}
+
+static char *reims_vgpu_pci_get_debug_status(Object *obj, Error **errp)
+{
+    char value[REIMS_VGPU_QEMU_DEBUG_STATUS_MAX] = { 0 };
+    int rc;
+
+    (void)obj;
+    rc = reims_vgpu_qemu_debug_status_get(value, sizeof(value));
+    if (rc != REIMS_VGPU_QEMU_OK) {
+        error_setg(errp, "reims-vgpu debug-status get failed: %d", rc);
+        return g_strdup("{}");
+    }
+    return g_strdup(value);
+}
+
 static void reims_vgpu_pci_instance_init(Object *obj)
 {
     PCIDevice *pdev = PCI_DEVICE(obj);
@@ -1399,6 +1519,35 @@ static void reims_vgpu_pci_class_init(ObjectClass *klass, const void *data)
     dc->hotpluggable = false;
     dc->user_creatable = true;
     device_class_set_legacy_reset(dc, reims_vgpu_pci_reset);
+    object_class_property_add_bool(klass, "draw-log",
+                                   reims_vgpu_pci_get_draw_log,
+                                   reims_vgpu_pci_set_draw_log);
+    object_class_property_set_description(
+        klass, "draw-log",
+        "Enable verbose reims-vgpu draw logging at runtime");
+    object_class_property_add_str(klass, "pipeline-dump-filter",
+                                  reims_vgpu_pci_get_pipeline_dump_filter,
+                                  reims_vgpu_pci_set_pipeline_dump_filter);
+    object_class_property_set_description(
+        klass, "pipeline-dump-filter",
+        "Exact fragment AIR SHA-256 selected for the next pipeline dump");
+    object_class_property_add_bool(klass, "pipeline-dump-next",
+                                   reims_vgpu_pci_get_pipeline_dump_next,
+                                   reims_vgpu_pci_set_pipeline_dump_next);
+    object_class_property_set_description(
+        klass, "pipeline-dump-next",
+        "Arm one pre-driver graphics-pipeline bundle capture");
+    object_class_property_add_bool(klass, "shader-override-reload",
+                                   reims_vgpu_pci_get_shader_override_reload,
+                                   reims_vgpu_pci_set_shader_override_reload);
+    object_class_property_set_description(
+        klass, "shader-override-reload",
+        "Queue a bounded asynchronous shader-override directory reload");
+    object_class_property_add_str(klass, "debug-status",
+                                  reims_vgpu_pci_get_debug_status, NULL);
+    object_class_property_set_description(
+        klass, "debug-status",
+        "Read-only JSON snapshot of the current graphics diagnostic stage");
 }
 
 static const TypeInfo reims_vgpu_pci_info = {
