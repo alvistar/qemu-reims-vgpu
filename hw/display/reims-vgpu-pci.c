@@ -30,6 +30,7 @@
 #include "system/address-spaces.h"
 #include "system/hw_accel.h"
 #include "system/memory.h"
+#include "system/ramblock.h"
 #include "system/runstate.h"
 #include "ui/console.h"
 #include "ui/surface.h"
@@ -168,6 +169,122 @@ static int reims_vgpu_pci_read_xreg(void *ctx, uint32_t index, uint64_t *out)
     return -1;
 }
 
+/* ---------- scatter-gather packing for map_pages (non-contig GPA lists) ----- */
+
+/*
+ * A fragmented GPA list used to fail closed, which meant a macOS scanout
+ * surface (~2040 non-contiguous 4K pages for 1920x1080 BGRA) could never be
+ * imported: map_pages returned -1 and the present path fell back to a stale
+ * host-side cache, publishing an all-black frame while the rendered content
+ * sat correct but unreachable in guest RAM.
+ *
+ * Pack such a list into ONE contiguous host-VA window by re-mmapping the SAME
+ * backing pages. This is an ALIAS, not a copy: stores through the window land
+ * in guest RAM, so `map_pages_stable = 1` remains truthful and no writeback
+ * step is needed. A staging copy would need writeback AND would make any
+ * pointer the caller cached dangle the moment the copy was freed.
+ *
+ * Requires fd-backed guest RAM (-object memory-backend-memfd). Anonymous guest
+ * RAM has no fd to re-map, so it still fails closed exactly as before.
+ */
+#define REIMS_VGPU_PACKED_WINDOWS_MAX 64
+
+typedef struct ReimsVgpuPackedWindow {
+    void *ptr;
+    size_t len;
+} ReimsVgpuPackedWindow;
+
+static QemuMutex reims_vgpu_packed_lock;
+static ReimsVgpuPackedWindow reims_vgpu_packed[REIMS_VGPU_PACKED_WINDOWS_MAX];
+
+static void reims_vgpu_packed_init(void)
+{
+    qemu_mutex_init(&reims_vgpu_packed_lock);
+}
+
+/* Remember a window so unmap_pages can munmap it (a plain guest-RAM alias must
+ * still be left alone, hence the registry rather than an unconditional
+ * munmap). Returns false when full, so the caller unwinds instead of leaking. */
+static bool reims_vgpu_packed_track(void *ptr, size_t len)
+{
+    size_t i;
+
+    qemu_mutex_lock(&reims_vgpu_packed_lock);
+    for (i = 0; i < REIMS_VGPU_PACKED_WINDOWS_MAX; i++) {
+        if (!reims_vgpu_packed[i].ptr) {
+            reims_vgpu_packed[i].ptr = ptr;
+            reims_vgpu_packed[i].len = len;
+            qemu_mutex_unlock(&reims_vgpu_packed_lock);
+            return true;
+        }
+    }
+    qemu_mutex_unlock(&reims_vgpu_packed_lock);
+    return false;
+}
+
+static void *reims_vgpu_pack_scattered(const uint64_t *gpas, size_t count,
+                                       hwaddr page)
+{
+    size_t total, i;
+    void *win;
+
+    if (count > SIZE_MAX / (size_t)page) {
+        return NULL;
+    }
+    total = count * (size_t)page;
+
+    /* Reserve the VA span first, then overwrite it page by page with MAP_FIXED
+     * so the window is contiguous by construction. */
+    win = mmap(NULL, total, PROT_NONE,
+               MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (win == MAP_FAILED) {
+        return NULL;
+    }
+
+    for (i = 0; i < count; i++) {
+        hwaddr xlat, plen = page;
+        MemoryRegion *mr;
+        RAMBlock *rb;
+        ram_addr_t off;
+        uint8_t *hva;
+        int fd;
+        off_t fd_off;
+
+        /* Hold RCU only across the lookups; mmap can block and must not run
+         * under the read-side critical section. */
+        rcu_read_lock();
+        mr = address_space_translate(&address_space_memory, gpas[i], &xlat,
+                                     &plen, true, MEMTXATTRS_UNSPECIFIED);
+        if (!mr || !memory_region_is_ram(mr) || plen < page) {
+            rcu_read_unlock();
+            goto unwind;
+        }
+        hva = (uint8_t *)memory_region_get_ram_ptr(mr) + xlat;
+        rb = qemu_ram_block_from_host(hva, false, &off);
+        if (!rb) {
+            rcu_read_unlock();
+            goto unwind;
+        }
+        fd = qemu_ram_get_fd(rb);
+        fd_off = (off_t)(qemu_ram_get_fd_offset(rb) + off);
+        rcu_read_unlock();
+
+        if (fd < 0) {
+            goto unwind; /* anonymous guest RAM: no fd to alias */
+        }
+        if (mmap((uint8_t *)win + i * (size_t)page, (size_t)page,
+                 PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd,
+                 fd_off) == MAP_FAILED) {
+            goto unwind;
+        }
+    }
+    return win;
+
+unwind:
+    munmap(win, total);
+    return NULL;
+}
+
 static int reims_vgpu_pci_map_pages(void *ctx, const uint64_t *gpas, size_t count,
                              void **out_ptr)
 {
@@ -261,16 +378,48 @@ static int reims_vgpu_pci_map_pages(void *ctx, const uint64_t *gpas, size_t coun
 
 fail:
     rcu_read_unlock();
+
+    /* Not packed-contiguous. Rather than fail closed (which strands every
+     * scattered scanout surface), alias the pages into one contiguous window. */
+    {
+        void *win = reims_vgpu_pack_scattered(gpas, count, page);
+
+        if (win) {
+            if (reims_vgpu_packed_track(win, count * (size_t)page)) {
+                *out_ptr = win;
+                return 0;
+            }
+            munmap(win, count * (size_t)page);
+        }
+    }
     return -1;
 }
 
 static void reims_vgpu_pci_unmap_pages(void *ctx, void *ptr, size_t len)
 {
+    size_t i;
+
     (void)ctx;
-    (void)ptr;
     (void)len;
-    /* Pointer is a direct alias of guest RAM (not an allocation) — nothing to
-     * free; guest RAM outlives the view. */
+    if (!ptr) {
+        return;
+    }
+
+    /* A packed window is a real mapping of ours and must be released. Anything
+     * else is a direct alias of guest RAM, which outlives the view. */
+    qemu_mutex_lock(&reims_vgpu_packed_lock);
+    for (i = 0; i < REIMS_VGPU_PACKED_WINDOWS_MAX; i++) {
+        if (reims_vgpu_packed[i].ptr == ptr) {
+            size_t wlen = reims_vgpu_packed[i].len;
+
+            reims_vgpu_packed[i].ptr = NULL;
+            reims_vgpu_packed[i].len = 0;
+            qemu_mutex_unlock(&reims_vgpu_packed_lock);
+            munmap(ptr, wlen);
+            return;
+        }
+    }
+    qemu_mutex_unlock(&reims_vgpu_packed_lock);
 }
 
 /* 1 = guest RAM, 0 = not (MMIO / ROM / unmapped). Mapper page-entry accept. */
@@ -1226,6 +1375,7 @@ static void reims_vgpu_pci_realize(PCIDevice *pdev, Error **errp)
         .map_pages_stable = 1,
     };
 
+    reims_vgpu_packed_init();
     qemu_mutex_init(&s->drain_mutex);
     qemu_cond_init(&s->drain_cond);
     qemu_mutex_init(&s->heartbeat_mutex);
