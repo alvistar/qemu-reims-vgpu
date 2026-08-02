@@ -71,6 +71,18 @@ enum {
     APPLESMC_ST_NEW_CMD              = 0x08,
 };
 
+/*
+ * Key attribute bits. A real SMC reports these alongside the value size and
+ * type code in its key-info structure. Values follow VirtualBox's DevSmc.cpp
+ * key table, which macOS accepts; only the bits this device uses are defined.
+ */
+enum {
+    APPLESMC_ATTR_PRIVATE            = 0x01,
+    APPLESMC_ATTR_FUNCTION           = 0x10,
+    APPLESMC_ATTR_WRITE              = 0x40,
+    APPLESMC_ATTR_READ               = 0x80,
+};
+
 enum {
     APPLESMC_ST_1E_CMD_INTRUPTED     = 0x80,
     APPLESMC_ST_1E_STILL_BAD_CMD     = 0x81,
@@ -93,6 +105,8 @@ static char default_osk[64] = "This is a dummy key. Enter the real key "
 struct AppleSMCData {
     uint8_t len;
     const char *key;
+    const char *type;
+    uint8_t attr;
     const char *data;
     QLIST_ENTRY(AppleSMCData) node;
 };
@@ -116,6 +130,13 @@ struct AppleSMCState {
     uint8_t data_pos;
     uint8_t data[255];
     char *osk;
+    /*
+     * Value backing the "#KEY" entry. applesmc_add_key() stores a pointer
+     * rather than copying, so a count derived from the list needs storage
+     * that lives as long as the device, the way osk does. Filled once at
+     * realize, after every key is registered.
+     */
+    uint8_t key_count[4];
     QLIST_HEAD(, AppleSMCData) data_def;
 };
 
@@ -258,13 +279,16 @@ static uint64_t applesmc_io_err_read(void *opaque, hwaddr addr, unsigned size)
 }
 
 static void applesmc_add_key(AppleSMCState *s, const char *key,
-                             int len, const char *data)
+                             const char *type, int len, uint8_t attr,
+                             const char *data)
 {
     struct AppleSMCData *def;
 
     def = g_new0(struct AppleSMCData, 1);
     def->key = key;
+    def->type = type;
     def->len = len;
+    def->attr = attr;
     def->data = data;
 
     QLIST_INSERT_HEAD(&s->data_def, def, node);
@@ -333,13 +357,25 @@ static void applesmc_isa_realize(DeviceState *dev, Error **errp)
         s->osk = default_osk;
     }
 
+    /*
+     * Type codes and attributes follow VirtualBox's DevSmc.cpp key table,
+     * which macOS accepts. MSSP is the one key that table does not carry;
+     * its entry mirrors NATJ without the write and private bits.
+     */
     QLIST_INIT(&s->data_def);
-    applesmc_add_key(s, "REV ", 6, "\x01\x13\x0f\x00\x00\x03");
-    applesmc_add_key(s, "OSK0", 32, s->osk);
-    applesmc_add_key(s, "OSK1", 32, s->osk + 32);
-    applesmc_add_key(s, "NATJ", 1, "\x00");
-    applesmc_add_key(s, "MSSP", 1, "\x00");
-    applesmc_add_key(s, "MSSD", 1, "\x03");
+    applesmc_add_key(s, "REV ", "{rev", 6, APPLESMC_ATTR_READ,
+                     "\x01\x13\x0f\x00\x00\x03");
+    applesmc_add_key(s, "OSK1", "ch8*", 32,
+                     APPLESMC_ATTR_READ | APPLESMC_ATTR_FUNCTION, s->osk + 32);
+    applesmc_add_key(s, "OSK0", "ch8*", 32,
+                     APPLESMC_ATTR_READ | APPLESMC_ATTR_FUNCTION, s->osk);
+    applesmc_add_key(s, "NATJ", "ui8 ", 1,
+                     APPLESMC_ATTR_READ | APPLESMC_ATTR_WRITE |
+                     APPLESMC_ATTR_PRIVATE, "\x00");
+    applesmc_add_key(s, "MSSP", "ui8 ", 1, APPLESMC_ATTR_READ, "\x00");
+    applesmc_add_key(s, "MSSD", "si8 ", 1,
+                     APPLESMC_ATTR_READ | APPLESMC_ATTR_WRITE |
+                     APPLESMC_ATTR_PRIVATE, "\x03");
 }
 
 static void applesmc_unrealize(DeviceState *dev)
