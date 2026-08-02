@@ -140,6 +140,23 @@ struct AppleSMCState {
     QLIST_HEAD(, AppleSMCData) data_def;
 };
 
+/*
+ * Command sequence. Both commands share the input phase:
+ *
+ *   cmd port (base + 0x04)     data port (base + 0x00)
+ *   ----------------------     -------------------------------------------
+ *   0x10 READ              ->  4 key bytes, then a 5th write carrying the
+ *                              payload length, which resolves
+ *                                                  -> read d->len value bytes
+ *   0x12 GET_KEY_BY_INDEX  ->  4 index bytes big-endian, then a 5th write,
+ *                              which resolves      -> read 4 key-name bytes
+ *   anything else          ->  err port (base + 0x1e) reads BAD_CMD
+ *
+ * The fifth data write is what triggers resolution; the first four only
+ * accumulate into s->key. A command issued while a previous one is still
+ * mid-sequence is refused with CMD_INTRUPTED. The error port latches until a
+ * command succeeds -- reading it does not clear it.
+ */
 static void applesmc_io_cmd_write(void *opaque, hwaddr addr, uint64_t val,
                                   unsigned size)
 {
@@ -149,6 +166,7 @@ static void applesmc_io_cmd_write(void *opaque, hwaddr addr, uint64_t val,
     smc_debug("CMD received: 0x%02x\n", (uint8_t)val);
     switch (val) {
     case APPLESMC_READ_CMD:
+    case APPLESMC_GET_KEY_BY_INDEX_CMD:
         /* did last command run through OK? */
         if (status == APPLESMC_ST_CMD_DONE || status == APPLESMC_ST_NEW_CMD) {
             s->cmd = val;
@@ -182,15 +200,77 @@ static const struct AppleSMCData *applesmc_find_key(AppleSMCState *s)
     return NULL;
 }
 
+static const struct AppleSMCData *applesmc_key_by_index(AppleSMCState *s,
+                                                        uint32_t index)
+{
+    struct AppleSMCData *d;
+    uint32_t i = 0;
+
+    QLIST_FOREACH(d, &s->data_def, node) {
+        if (i++ == index) {
+            return d;
+        }
+    }
+    return NULL;
+}
+
+/* Publish a resolved payload and clear the latched error. */
+static void applesmc_take_payload(AppleSMCState *s, const void *data,
+                                  uint8_t len)
+{
+    memcpy(s->data, data, len);
+    s->data_len = len;
+    s->data_pos = 0;
+    s->status = APPLESMC_ST_ACK | APPLESMC_ST_DATA_READY;
+    s->status_1e = APPLESMC_ST_CMD_DONE;
+}
+
+static void applesmc_fail(AppleSMCState *s, uint8_t err)
+{
+    s->status = APPLESMC_ST_CMD_DONE;
+    s->status_1e = err;
+}
+
+/* Runs on the fifth data write, once s->key holds four accumulated bytes. */
+static void applesmc_resolve(AppleSMCState *s)
+{
+    const struct AppleSMCData *d;
+    uint32_t index;
+
+    switch (s->cmd) {
+    case APPLESMC_READ_CMD:
+        d = applesmc_find_key(s);
+        if (d == NULL) {
+            smc_debug("READ_CMD: key '%c%c%c%c' not found!\n",
+                      s->key[0], s->key[1], s->key[2], s->key[3]);
+            applesmc_fail(s, APPLESMC_ST_1E_NOEXIST);
+            return;
+        }
+        applesmc_take_payload(s, d->data, d->len);
+        break;
+    case APPLESMC_GET_KEY_BY_INDEX_CMD:
+        index = ldl_be_p(s->key);
+        d = applesmc_key_by_index(s, index);
+        if (d == NULL) {
+            smc_debug("GET_KEY_BY_INDEX: index %u past end of key list\n",
+                      index);
+            applesmc_fail(s, APPLESMC_ST_1E_BAD_INDEX);
+            return;
+        }
+        applesmc_take_payload(s, d->key, 4);
+        break;
+    }
+}
+
 static void applesmc_io_data_write(void *opaque, hwaddr addr, uint64_t val,
                                    unsigned size)
 {
     AppleSMCState *s = opaque;
-    const struct AppleSMCData *d;
 
     smc_debug("DATA received: 0x%02x\n", (uint8_t)val);
     switch (s->cmd) {
     case APPLESMC_READ_CMD:
+    case APPLESMC_GET_KEY_BY_INDEX_CMD:
         if ((s->status & 0x0f) == APPLESMC_ST_CMD_DONE) {
             break;
         }
@@ -198,19 +278,7 @@ static void applesmc_io_data_write(void *opaque, hwaddr addr, uint64_t val,
             s->key[s->read_pos] = val;
             s->status = APPLESMC_ST_ACK;
         } else if (s->read_pos == 4) {
-            d = applesmc_find_key(s);
-            if (d != NULL) {
-                memcpy(s->data, d->data, d->len);
-                s->data_len = d->len;
-                s->data_pos = 0;
-                s->status = APPLESMC_ST_ACK | APPLESMC_ST_DATA_READY;
-                s->status_1e = APPLESMC_ST_CMD_DONE;  /* clear on valid key */
-            } else {
-                smc_debug("READ_CMD: key '%c%c%c%c' not found!\n",
-                          s->key[0], s->key[1], s->key[2], s->key[3]);
-                s->status = APPLESMC_ST_CMD_DONE;
-                s->status_1e = APPLESMC_ST_1E_NOEXIST;
-            }
+            applesmc_resolve(s);
         }
         s->read_pos++;
         break;
@@ -233,6 +301,7 @@ static uint64_t applesmc_io_data_read(void *opaque, hwaddr addr, unsigned size)
 
     switch (s->cmd) {
     case APPLESMC_READ_CMD:
+    case APPLESMC_GET_KEY_BY_INDEX_CMD:
         if (!(s->status & APPLESMC_ST_DATA_READY)) {
             break;
         }
@@ -336,6 +405,8 @@ static const MemoryRegionOps applesmc_err_io_ops = {
 static void applesmc_isa_realize(DeviceState *dev, Error **errp)
 {
     AppleSMCState *s = APPLE_SMC(dev);
+    struct AppleSMCData *d;
+    uint32_t key_count = 0;
 
     memory_region_init_io(&s->io_data, OBJECT(s), &applesmc_data_io_ops, s,
                           "applesmc-data", 1);
@@ -376,6 +447,18 @@ static void applesmc_isa_realize(DeviceState *dev, Error **errp)
     applesmc_add_key(s, "MSSD", "si8 ", 1,
                      APPLESMC_ATTR_READ | APPLESMC_ATTR_WRITE |
                      APPLESMC_ATTR_PRIVATE, "\x03");
+    /*
+     * "#KEY" is registered last so head-insertion places it at index 0, where
+     * a real SMC keeps it: '#' is 0x23, below the first byte of every other
+     * key. Its value is the number of keys the sweep returns, itself
+     * included, counted from the list so it cannot drift when a key is added.
+     */
+    applesmc_add_key(s, "#KEY", "ui32", 4, APPLESMC_ATTR_READ,
+                     (const char *)s->key_count);
+    QLIST_FOREACH(d, &s->data_def, node) {
+        key_count++;
+    }
+    stl_be_p(s->key_count, key_count);
 }
 
 static void applesmc_unrealize(DeviceState *dev)
