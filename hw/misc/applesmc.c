@@ -323,6 +323,15 @@ static uint64_t applesmc_io_data_read(void *opaque, hwaddr addr, unsigned size)
     case APPLESMC_GET_KEY_BY_INDEX_CMD:
     case APPLESMC_GET_KEY_TYPE_CMD:
         if (!(s->status & APPLESMC_ST_DATA_READY)) {
+            /*
+             * Nothing resolved for this command, so there is no payload to
+             * serve. Return a defined value instead of whatever the previous
+             * command left behind: a stale byte is indistinguishable from a
+             * real one, and a failed "#KEY" read handing back a leftover byte
+             * is how a client ends up acting on a key count that was never
+             * reported.
+             */
+            s->last_ret = 0x00;
             break;
         }
         if (s->data_pos < s->data_len) {
@@ -342,6 +351,7 @@ static uint64_t applesmc_io_data_read(void *opaque, hwaddr addr, unsigned size)
         }
         break;
     default:
+        s->last_ret = 0x00;
         s->status = APPLESMC_ST_CMD_DONE;
         s->status_1e = APPLESMC_ST_1E_STILL_BAD_CMD;
     }
