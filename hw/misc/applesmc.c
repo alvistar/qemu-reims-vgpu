@@ -141,7 +141,7 @@ struct AppleSMCState {
 };
 
 /*
- * Command sequence. Both commands share the input phase:
+ * Command sequence. All three commands share the input phase:
  *
  *   cmd port (base + 0x04)     data port (base + 0x00)
  *   ----------------------     -------------------------------------------
@@ -150,6 +150,9 @@ struct AppleSMCState {
  *                                                  -> read d->len value bytes
  *   0x12 GET_KEY_BY_INDEX  ->  4 index bytes big-endian, then a 5th write,
  *                              which resolves      -> read 4 key-name bytes
+ *   0x13 GET_KEY_TYPE      ->  4 key bytes, then a 5th write, which resolves
+ *                                                  -> read 6 info bytes:
+ *                                                     [len | type[4] | attr]
  *   anything else          ->  err port (base + 0x1e) reads BAD_CMD
  *
  * The fifth data write is what triggers resolution; the first four only
@@ -167,6 +170,7 @@ static void applesmc_io_cmd_write(void *opaque, hwaddr addr, uint64_t val,
     switch (val) {
     case APPLESMC_READ_CMD:
     case APPLESMC_GET_KEY_BY_INDEX_CMD:
+    case APPLESMC_GET_KEY_TYPE_CMD:
         /* did last command run through OK? */
         if (status == APPLESMC_ST_CMD_DONE || status == APPLESMC_ST_NEW_CMD) {
             s->cmd = val;
@@ -235,6 +239,7 @@ static void applesmc_fail(AppleSMCState *s, uint8_t err)
 static void applesmc_resolve(AppleSMCState *s)
 {
     const struct AppleSMCData *d;
+    uint8_t info[6];
     uint32_t index;
 
     switch (s->cmd) {
@@ -259,6 +264,19 @@ static void applesmc_resolve(AppleSMCState *s)
         }
         applesmc_take_payload(s, d->key, 4);
         break;
+    case APPLESMC_GET_KEY_TYPE_CMD:
+        d = applesmc_find_key(s);
+        if (d == NULL) {
+            smc_debug("GET_KEY_TYPE: key '%c%c%c%c' not found!\n",
+                      s->key[0], s->key[1], s->key[2], s->key[3]);
+            applesmc_fail(s, APPLESMC_ST_1E_NOEXIST);
+            return;
+        }
+        info[0] = d->len;
+        memcpy(&info[1], d->type, 4);
+        info[5] = d->attr;
+        applesmc_take_payload(s, info, sizeof(info));
+        break;
     }
 }
 
@@ -271,6 +289,7 @@ static void applesmc_io_data_write(void *opaque, hwaddr addr, uint64_t val,
     switch (s->cmd) {
     case APPLESMC_READ_CMD:
     case APPLESMC_GET_KEY_BY_INDEX_CMD:
+    case APPLESMC_GET_KEY_TYPE_CMD:
         if ((s->status & 0x0f) == APPLESMC_ST_CMD_DONE) {
             break;
         }
@@ -302,6 +321,7 @@ static uint64_t applesmc_io_data_read(void *opaque, hwaddr addr, unsigned size)
     switch (s->cmd) {
     case APPLESMC_READ_CMD:
     case APPLESMC_GET_KEY_BY_INDEX_CMD:
+    case APPLESMC_GET_KEY_TYPE_CMD:
         if (!(s->status & APPLESMC_ST_DATA_READY)) {
             break;
         }
