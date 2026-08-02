@@ -141,24 +141,31 @@ struct AppleSMCState {
 };
 
 /*
- * Command sequence. All three commands share the input phase:
+ * Command sequence. All three commands accumulate four argument bytes into
+ * s->key, but they do NOT share a resolution point:
  *
  *   cmd port (base + 0x04)     data port (base + 0x00)
  *   ----------------------     -------------------------------------------
  *   0x10 READ              ->  4 key bytes, then a 5th write carrying the
- *                              payload length, which resolves
+ *                              payload length. The 5th write resolves; its
+ *                              value is ignored and d->len bytes are served
  *                                                  -> read d->len value bytes
- *   0x12 GET_KEY_BY_INDEX  ->  4 index bytes big-endian, then a 5th write,
- *                              which resolves      -> read 4 key-name bytes
- *   0x13 GET_KEY_TYPE      ->  4 key bytes, then a 5th write, which resolves
+ *   0x12 GET_KEY_BY_INDEX  ->  4 index bytes big-endian. The 4th write
+ *                              resolves            -> read 4 key-name bytes
+ *   0x13 GET_KEY_TYPE      ->  4 key bytes. The 4th write resolves
  *                                                  -> read 6 info bytes:
  *                                                     [len | type[4] | attr]
  *   anything else          ->  err port (base + 0x1e) reads BAD_CMD
  *
- * The fifth data write is what triggers resolution; the first four only
- * accumulate into s->key. A command issued while a previous one is still
- * mid-sequence is refused with CMD_INTRUPTED. The error port latches until a
- * command succeeds -- reading it does not clear it.
+ * The asymmetry is not a simplification opportunity: macOS sends no fifth
+ * write for 0x12 and 0x13, so waiting for one leaves the device parked while
+ * the guest polls the status port forever. applesmc_io_data_write() encodes
+ * it as resolve_pos.
+ *
+ * A command issued while a previous one is still mid-sequence is refused with
+ * CMD_INTRUPTED. The error port latches until a command succeeds -- reading it
+ * does not clear it. A partially drained payload leaves DATA_READY set, so the
+ * next command is refused until the client finishes reading.
  */
 static void applesmc_io_cmd_write(void *opaque, hwaddr addr, uint64_t val,
                                   unsigned size)
@@ -235,7 +242,11 @@ static void applesmc_fail(AppleSMCState *s, uint8_t err)
     s->status_1e = err;
 }
 
-/* Runs on the fifth data write, once s->key holds four accumulated bytes. */
+/*
+ * Runs on the resolving argument write, once s->key holds four accumulated
+ * bytes: the fifth data write for READ_CMD, the fourth for the index and
+ * key-info lookups.
+ */
 static void applesmc_resolve(AppleSMCState *s)
 {
     const struct AppleSMCData *d;
@@ -284,6 +295,14 @@ static void applesmc_io_data_write(void *opaque, hwaddr addr, uint64_t val,
                                    unsigned size)
 {
     AppleSMCState *s = opaque;
+    /*
+     * Which argument write makes the payload available. READ_CMD takes four
+     * key bytes and then a fifth write carrying the payload length, which is
+     * what resolves it. The index and key-info lookups resolve on the fourth
+     * byte and the client polls the status port from there; macOS sends no
+     * fifth write for them, so waiting for one deadlocks the guest.
+     */
+    uint8_t resolve_pos = (s->cmd == APPLESMC_READ_CMD) ? 4 : 3;
 
     smc_debug("DATA received: 0x%02x\n", (uint8_t)val);
     switch (s->cmd) {
@@ -296,7 +315,8 @@ static void applesmc_io_data_write(void *opaque, hwaddr addr, uint64_t val,
         if (s->read_pos < 4) {
             s->key[s->read_pos] = val;
             s->status = APPLESMC_ST_ACK;
-        } else if (s->read_pos == 4) {
+        }
+        if (s->read_pos == resolve_pos) {
             applesmc_resolve(s);
         }
         s->read_pos++;

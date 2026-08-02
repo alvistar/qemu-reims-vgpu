@@ -6,9 +6,14 @@
  * Copyright (c) 2026 Alessandro Viganò
  *
  * Exercises the port-mapped command protocol: key read, key enumeration by
- * index, and key-info lookup. Every command shares an input phase of four
- * argument bytes followed by a fifth write carrying the payload length, which
- * is what triggers resolution.
+ * index, and key-info lookup.
+ *
+ * Command framing is not uniform, and the difference is what this file exists
+ * to pin. READ_CMD takes four key bytes plus a fifth write carrying the
+ * payload length; the index and key-info lookups resolve on the fourth byte
+ * and take no fifth write. smc_request() sends the length-framed form,
+ * smc_request_bare() the four-byte form. A test that always sends the fifth
+ * byte passes under either framing and cannot tell them apart.
  */
 
 #include "qemu/osdep.h"
@@ -86,6 +91,18 @@ static uint8_t smc_err(QTestState *qts)
 static uint8_t smc_status(QTestState *qts)
 {
     return qtest_inb(qts, CMD_PORT);
+}
+
+/* Write a command and exactly four argument bytes -- no length write. */
+static void smc_request_bare(QTestState *qts, uint8_t cmd, const void *arg)
+{
+    const uint8_t *bytes = arg;
+    int i;
+
+    qtest_outb(qts, CMD_PORT, cmd);
+    for (i = 0; i < 4; i++) {
+        qtest_outb(qts, DATA_PORT, bytes[i]);
+    }
 }
 
 static void smc_take(QTestState *qts, uint8_t *buf, uint8_t len)
@@ -283,7 +300,7 @@ static void test_read_values(void)
     g_assert_true(smc_read_key(qts, "NATJ", buf, 1));
     g_assert_cmpuint(buf[0], ==, 0x00);
 
-    /* The OSK halves must survive the metadata and input-phase rework. */
+    /* OSK0 and OSK1 are what the guest reads to unlock; they must be exact. */
     g_assert_true(smc_read_key(qts, "OSK0", buf, 32));
     g_assert_cmpint(memcmp(buf, fake_osk, 32), ==, 0);
     g_assert_true(smc_read_key(qts, "OSK1", buf, 32));
@@ -320,9 +337,9 @@ static void test_no_stale_data(void)
 }
 
 /*
- * Regression: the guard that refuses a command issued while a previous one is
- * still mid-sequence lives inside the switch the input-phase rework
- * restructured, and nothing else holds it.
+ * A command issued while a previous one is still mid-sequence must be refused
+ * with CMD_INTRUPTED. Nothing but the status check in applesmc_io_cmd_write()
+ * enforces that, and the accepted-command arm now carries three commands.
  */
 static void test_command_interrupted(void)
 {
@@ -416,6 +433,47 @@ static void test_error_clears_on_success(void)
 }
 
 /*
+ * Framing differs per command, and getting it wrong deadlocks a real guest.
+ * macOS writes four argument bytes for the index and key-info lookups and
+ * then polls the status port; it sends no fifth length write for them. It
+ * does send one for READ_CMD. A test that always writes the fifth byte
+ * passes under either framing and cannot tell them apart, so assert the
+ * bare four-byte form here and pin READ_CMD's asymmetry alongside it.
+ */
+static void test_framing_per_command(void)
+{
+    QTestState *qts = applesmc_start();
+    uint8_t info[INFO_LEN];
+    uint8_t be[4];
+    char name[4];
+
+    /* GET_KEY_BY_INDEX resolves on the fourth byte. */
+    put_be32(be, 0);
+    smc_request_bare(qts, CMD_BY_INDEX, be);
+    g_assert_cmpuint(smc_status(qts) & 0x01, ==, 0x01);
+    g_assert_cmpuint(smc_err(qts), ==, ST_1E_CMD_DONE);
+    smc_take(qts, (uint8_t *)name, 4);
+    g_assert_cmpint(memcmp(name, "#KEY", 4), ==, 0);
+
+    /* GET_KEY_TYPE resolves on the fourth byte too. */
+    smc_request_bare(qts, CMD_KEY_TYPE, "OSK0");
+    g_assert_cmpuint(smc_status(qts) & 0x01, ==, 0x01);
+    smc_take(qts, info, INFO_LEN);
+    g_assert_cmpuint(info[INFO_SIZE_OFF], ==, 32);
+
+    /* READ_CMD does not: four bytes leave it without data. */
+    smc_request_bare(qts, CMD_READ, "MSSD");
+    g_assert_cmpuint(smc_status(qts) & 0x01, ==, 0x00);
+    /* The fifth write carries the payload length and resolves it. */
+    qtest_outb(qts, DATA_PORT, 1);
+    g_assert_cmpuint(smc_status(qts) & 0x01, ==, 0x01);
+    smc_take(qts, info, 1);
+    g_assert_cmpuint(info[0], ==, 0x03);
+
+    qtest_quit(qts);
+}
+
+/*
  * A refused command must not stay armed. Refusal latches an error and re-arms
  * the argument phase, so if the command is left in place the bytes that follow
  * resolve the *previous* command and clear the latch along with it -- handing
@@ -480,6 +538,7 @@ int main(int argc, char **argv)
                    test_error_clears_on_success);
     qtest_add_func("/applesmc/refused-command-does-not-resolve",
                    test_refused_command_does_not_resolve);
+    qtest_add_func("/applesmc/framing-per-command", test_framing_per_command);
 
     return g_test_run();
 }
