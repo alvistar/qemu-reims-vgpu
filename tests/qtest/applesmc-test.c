@@ -37,6 +37,15 @@
 #define ST_1E_BAD_INDEX         0xb8
 
 /* Six-byte key-info layout returned by CMD_KEY_TYPE. */
+/* Status-port bit reporting that a payload is waiting to be drained. */
+#define ST_DATA_READY           0x01
+
+/* Attribute bits, as published in the key-info block. */
+#define ATTR_PRIVATE            0x01
+#define ATTR_FUNCTION           0x10
+#define ATTR_WRITE              0x40
+#define ATTR_READ               0x80
+
 #define INFO_LEN                6
 #define INFO_SIZE_OFF           0
 #define INFO_TYPE_OFF           1
@@ -257,15 +266,20 @@ static void test_every_index_resolves(void)
 }
 
 static void assert_key_info(QTestState *qts, const char *key,
-                            uint8_t expect_len, const char *expect_type)
+                            uint8_t expect_len, const char *expect_type,
+                            uint8_t expect_attr)
 {
     uint8_t info[INFO_LEN];
 
     g_assert_true(smc_key_info(qts, key, info));
     g_assert_cmpuint(info[INFO_SIZE_OFF], ==, expect_len);
     g_assert_cmpint(memcmp(&info[INFO_TYPE_OFF], expect_type, 4), ==, 0);
-    /* Every key this device carries is at least readable. */
-    g_assert_cmpuint(info[INFO_ATTR_OFF] & 0x80, ==, 0x80);
+    /*
+     * Compare the whole attribute byte. Asserting only the READ bit would
+     * let WRITE, PRIVATE or FUNCTION be dropped from a key without any test
+     * noticing, and a guest reads all four to decide what it may do.
+     */
+    g_assert_cmphex(info[INFO_ATTR_OFF], ==, expect_attr);
 }
 
 static void test_key_info(void)
@@ -273,14 +287,16 @@ static void test_key_info(void)
     QTestState *qts = applesmc_start();
     uint8_t info[INFO_LEN];
 
-    assert_key_info(qts, "#KEY", 4, "ui32");
-    assert_key_info(qts, "OSK0", 32, "ch8*");
-    assert_key_info(qts, "OSK1", 32, "ch8*");
-    assert_key_info(qts, "NATJ", 1, "ui8 ");
-    assert_key_info(qts, "MSSP", 1, "ui8 ");
-    assert_key_info(qts, "MSSD", 1, "si8 ");
+    assert_key_info(qts, "#KEY", 4, "ui32", ATTR_READ);
+    assert_key_info(qts, "OSK0", 32, "ch8*", ATTR_READ | ATTR_FUNCTION);
+    assert_key_info(qts, "OSK1", 32, "ch8*", ATTR_READ | ATTR_FUNCTION);
+    assert_key_info(qts, "NATJ", 1, "ui8 ",
+                    ATTR_READ | ATTR_WRITE | ATTR_PRIVATE);
+    assert_key_info(qts, "MSSP", 1, "ui8 ", ATTR_READ);
+    assert_key_info(qts, "MSSD", 1, "si8 ",
+                    ATTR_READ | ATTR_WRITE | ATTR_PRIVATE);
     /* REV is the only key whose type is not a plain identifier. */
-    assert_key_info(qts, "REV ", 6, "{rev");
+    assert_key_info(qts, "REV ", 6, "{rev", ATTR_READ);
 
     g_assert_false(smc_key_info(qts, "ZZZZ", info));
     g_assert_cmpuint(smc_err(qts), ==, ST_1E_NOEXIST);
@@ -495,7 +511,7 @@ static void test_refused_command_does_not_resolve(void)
         qtest_outb(qts, DATA_PORT, "MSSD"[i]);
     }
     qtest_outb(qts, DATA_PORT, 1);
-    g_assert_cmpuint(smc_status(qts) & 0x01, ==, 0x00);
+    g_assert_cmphex(smc_status(qts) & ST_DATA_READY, ==, 0x00);
     g_assert_cmpuint(smc_err(qts), ==, ST_1E_STILL_BAD_CMD);
 
     /* Same for a command refused because another was mid-sequence. */
@@ -506,11 +522,52 @@ static void test_refused_command_does_not_resolve(void)
     for (i = 0; i < 4; i++) {
         qtest_outb(qts, DATA_PORT, 0x00);
     }
-    g_assert_cmpuint(smc_status(qts) & 0x01, ==, 0x00);
+    g_assert_cmphex(smc_status(qts) & ST_DATA_READY, ==, 0x00);
     g_assert_cmpuint(smc_err(qts), ==, ST_1E_STILL_BAD_CMD);
 
     /* And the device is still usable afterwards. */
     g_assert_true(smc_read_key(qts, "#KEY", buf, 4));
+
+    qtest_quit(qts);
+}
+
+/*
+ * The payload length a client writes to close a READ_CMD request is discarded.
+ * The device always stages the key's own length, which is what upstream did
+ * before this series and what every known client relies on -- Linux's applesmc
+ * driver and macOS both ask for exactly the length the key reports. Asking for
+ * less does not produce a short payload; it produces the whole one, and the
+ * undrained remainder blocks the next command until it is read or discarded.
+ *
+ * Nothing here argues that is the right contract. It is pinned so that a later
+ * change to honour the requested length has to be a deliberate one, made with
+ * evidence about what real firmware does, rather than an accident.
+ */
+static void test_requested_length_is_ignored(void)
+{
+    QTestState *qts = applesmc_start();
+    uint8_t buf[32];
+
+    /* Ask for one byte of a 32-byte key; the whole key is staged anyway. */
+    smc_request(qts, CMD_READ, "OSK0", 1);
+    g_assert_cmpuint(smc_err(qts), ==, ST_1E_CMD_DONE);
+    smc_take(qts, buf, 32);
+    g_assert_cmpint(memcmp(buf, fake_osk, 32), ==, 0);
+    g_assert_cmphex(smc_status(qts) & ST_DATA_READY, ==, 0x00);
+
+    /* Same request, but stop after one byte: the payload is still pending. */
+    smc_request(qts, CMD_READ, "OSK0", 1);
+    g_assert_cmpuint(smc_err(qts), ==, ST_1E_CMD_DONE);
+    buf[0] = qtest_inb(qts, DATA_PORT);
+    g_assert_cmphex(smc_status(qts) & ST_DATA_READY, ==, ST_DATA_READY);
+
+    /* So the next command is refused rather than overwriting it silently. */
+    qtest_outb(qts, CMD_PORT, CMD_READ);
+    g_assert_cmpuint(smc_err(qts), ==, ST_1E_CMD_INTRUPTED);
+
+    /* Refusal drops the remainder, and the device recovers on its own. */
+    g_assert_cmphex(smc_status(qts) & ST_DATA_READY, ==, 0x00);
+    g_assert_true(smc_read_key(qts, "MSSP", buf, 1));
 
     qtest_quit(qts);
 }
@@ -539,6 +596,8 @@ int main(int argc, char **argv)
     qtest_add_func("/applesmc/refused-command-does-not-resolve",
                    test_refused_command_does_not_resolve);
     qtest_add_func("/applesmc/framing-per-command", test_framing_per_command);
+    qtest_add_func("/applesmc/requested-length-is-ignored",
+                   test_requested_length_is_ignored);
 
     return g_test_run();
 }
