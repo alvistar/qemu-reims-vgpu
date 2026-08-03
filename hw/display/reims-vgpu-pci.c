@@ -189,6 +189,25 @@ static int reims_vgpu_pci_read_xreg(void *ctx, uint32_t index, uint64_t *out)
  */
 #define REIMS_VGPU_PACKED_WINDOWS_MAX 64
 
+/*
+ * map_pages failure codes. The ABI only fixes 0 = success, so every other exit
+ * gets its own value: a bare -1 collapsed eight distinct causes into one, and
+ * the always-on `qemu_map_pages_callback_failed rc=` line could not tell them
+ * apart. Losing a scanout import is a real loss of guest work, so the reason
+ * has to be visible without a rebuild.
+ *
+ * MMAP additionally carries errno as -(1000 + errno), e.g. -1012 = ENOMEM.
+ */
+#define REIMS_VGPU_MAP_ERR_BAD_ARGS      (-1)
+#define REIMS_VGPU_MAP_ERR_PACK_OVERFLOW (-2)
+#define REIMS_VGPU_MAP_ERR_PACK_RESERVE  (-3)
+#define REIMS_VGPU_MAP_ERR_PACK_NOT_RAM  (-4)
+#define REIMS_VGPU_MAP_ERR_PACK_NO_BLOCK (-5)
+#define REIMS_VGPU_MAP_ERR_PACK_NO_FD    (-6)
+#define REIMS_VGPU_MAP_ERR_PACK_MMAP     (-7)
+#define REIMS_VGPU_MAP_ERR_REGISTRY_FULL (-8)
+#define REIMS_VGPU_MAP_ERR_MMAP_ERRNO(e) (-(1000 + ((e) & 0x3ff)))
+
 typedef struct ReimsVgpuPackedWindow {
     void *ptr;
     size_t len;
@@ -222,13 +241,17 @@ static bool reims_vgpu_packed_track(void *ptr, size_t len)
     return false;
 }
 
+/* On failure returns NULL and stores the exit reason in *reason (see the
+ * REIMS_VGPU_MAP_ERR_* codes above), so the caller can report which of the six
+ * ways packing can fail actually fired. */
 static void *reims_vgpu_pack_scattered(const uint64_t *gpas, size_t count,
-                                       hwaddr page)
+                                       hwaddr page, int *reason)
 {
     size_t total, i;
     void *win;
 
     if (count > SIZE_MAX / (size_t)page) {
+        *reason = REIMS_VGPU_MAP_ERR_PACK_OVERFLOW;
         return NULL;
     }
     total = count * (size_t)page;
@@ -238,6 +261,7 @@ static void *reims_vgpu_pack_scattered(const uint64_t *gpas, size_t count,
     win = mmap(NULL, total, PROT_NONE,
                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (win == MAP_FAILED) {
+        *reason = REIMS_VGPU_MAP_ERR_PACK_RESERVE;
         return NULL;
     }
 
@@ -257,12 +281,14 @@ static void *reims_vgpu_pack_scattered(const uint64_t *gpas, size_t count,
                                      &plen, true, MEMTXATTRS_UNSPECIFIED);
         if (!mr || !memory_region_is_ram(mr) || plen < page) {
             rcu_read_unlock();
+            *reason = REIMS_VGPU_MAP_ERR_PACK_NOT_RAM;
             goto unwind;
         }
         hva = (uint8_t *)memory_region_get_ram_ptr(mr) + xlat;
         rb = qemu_ram_block_from_host(hva, false, &off);
         if (!rb) {
             rcu_read_unlock();
+            *reason = REIMS_VGPU_MAP_ERR_PACK_NO_BLOCK;
             goto unwind;
         }
         fd = qemu_ram_get_fd(rb);
@@ -270,11 +296,16 @@ static void *reims_vgpu_pack_scattered(const uint64_t *gpas, size_t count,
         rcu_read_unlock();
 
         if (fd < 0) {
+            *reason = REIMS_VGPU_MAP_ERR_PACK_NO_FD;
             goto unwind; /* anonymous guest RAM: no fd to alias */
         }
         if (mmap((uint8_t *)win + i * (size_t)page, (size_t)page,
                  PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd,
                  fd_off) == MAP_FAILED) {
+            /* errno distinguishes ENOMEM (VMA/commit exhaustion) from EINVAL
+             * (bad offset/alignment) without another rebuild. */
+            *reason = errno ? REIMS_VGPU_MAP_ERR_MMAP_ERRNO(errno)
+                            : REIMS_VGPU_MAP_ERR_PACK_MMAP;
             goto unwind;
         }
     }
@@ -296,7 +327,7 @@ static int reims_vgpu_pci_map_pages(void *ctx, const uint64_t *gpas, size_t coun
 
     (void)ctx;
     if (!gpas || count == 0 || !out_ptr) {
-        return -1;
+        return REIMS_VGPU_MAP_ERR_BAD_ARGS;
     }
 
     /*
@@ -382,7 +413,8 @@ fail:
     /* Not packed-contiguous. Rather than fail closed (which strands every
      * scattered scanout surface), alias the pages into one contiguous window. */
     {
-        void *win = reims_vgpu_pack_scattered(gpas, count, page);
+        int reason = REIMS_VGPU_MAP_ERR_PACK_MMAP;
+        void *win = reims_vgpu_pack_scattered(gpas, count, page, &reason);
 
         if (win) {
             if (reims_vgpu_packed_track(win, count * (size_t)page)) {
@@ -390,9 +422,13 @@ fail:
                 return 0;
             }
             munmap(win, count * (size_t)page);
+            /* Packing succeeded but the window registry is full, so the alias
+             * could not be owned and had to be released. Distinct from a pack
+             * failure: the fix is a bigger registry, not a different mapping. */
+            reason = REIMS_VGPU_MAP_ERR_REGISTRY_FULL;
         }
+        return reason;
     }
-    return -1;
 }
 
 static void reims_vgpu_pci_unmap_pages(void *ctx, void *ptr, size_t len)
