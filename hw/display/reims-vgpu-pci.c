@@ -221,6 +221,16 @@ static void reims_vgpu_packed_init(void)
     qemu_mutex_init(&reims_vgpu_packed_lock);
 }
 
+/* Diagnostic override: restore the pre-2026-08-04 map_pages_stable = 1
+ * declaration for a single A/B boot. Default 0 -- see the .map_pages_stable
+ * initialiser below for why 1 is not truthful once packing is possible. */
+static int reims_vgpu_force_map_pages_stable(void)
+{
+    const char *v = getenv("REIMS_VGPU_FORCE_MAP_PAGES_STABLE");
+
+    return (v && v[0] == '1' && v[1] == '\0') ? 1 : 0;
+}
+
 /* Remember a window so unmap_pages can munmap it (a plain guest-RAM alias must
  * still be left alone, hence the registry rather than an unconditional
  * munmap). Returns false when full, so the caller unwinds instead of leaking. */
@@ -1406,9 +1416,27 @@ static void reims_vgpu_pci_realize(PCIDevice *pdev, Error **errp)
         .unmap_pages = reims_vgpu_pci_unmap_pages,
         .is_ram_gpa = reims_vgpu_pci_is_ram_gpa,
         .notify_actions = reims_vgpu_pci_notify_actions,
-        /* map_pages hands back memory_region_get_ram_ptr()+xlat directly and
-         * unmap_pages is a no-op: guest RAM outlives every view. */
-        .map_pages_stable = 1,
+        /* map_pages hands back memory_region_get_ram_ptr()+xlat directly ONLY
+         * when the guest page list is already host-contiguous. Since
+         * "alias scattered GPA lists instead of failing closed", a scattered
+         * list -- which is every macOS scanout surface -- is served by
+         * reims_vgpu_pack_scattered(), whose window reims_vgpu_pci_unmap_pages()
+         * genuinely munmap()s. All three clauses of the map_pages_stable
+         * contract are therefore false for such a view: the pointer does NOT
+         * stay valid for the device lifetime, unmap_pages is NOT a no-op, and
+         * the VA can be recycled by any later mmap -- including the next packed
+         * window over a different surface's guest pages.
+         *
+         * The Rust side caches VK_EXT_external_memory_host imports by host-VA
+         * containment and keeps them until engine teardown, so declaring
+         * stability here is what lets the GPU keep DMAing through a torn-down
+         * alias. It already guards against exactly this and fails closed with
+         * PresentRunsUnstable, falling back to the portable CPU writeback; that
+         * guard only works if this answer is honest.
+         *
+         * REIMS_VGPU_FORCE_MAP_PAGES_STABLE=1 restores the old declaration for
+         * one A/B boot. Diagnostic only -- it re-arms the hazard. */
+        .map_pages_stable = reims_vgpu_force_map_pages_stable(),
     };
 
     reims_vgpu_packed_init();
